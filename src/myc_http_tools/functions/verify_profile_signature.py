@@ -1,17 +1,21 @@
-"""Strict, local verification of the downstream profile signature.
+"""Strict, local verification of the downstream profile signatures.
 
-Contract (shared with the gateway and the JavaScript SDK):
+Contract (shared with the gateway and the other SDKs):
 
 - ``x-mycelium-profile-signature`` is a compact JWS, ``alg: EdDSA``, with the
   key version as ``kid`` in the protected header;
+- ``x-mycelium-profile-signature-pq`` is a second compact JWS over the same
+  claims, ``alg: ML-DSA-65`` (pure ML-DSA, empty context). It is required
+  and verified under the ``dual`` policy and never read under ``classical``;
 - claims ``{iat, ph, aud}``: ``ph`` is the unpadded Base64URL SHA-256 of the
   exact ``x-mycelium-profile`` value; ``iat`` is checked against a symmetric,
   inclusive tolerance window; ``aud`` is compared with the expected
   audience (always configured by a JWKS-backed downstream).
 
-Checks run in a fixed precedence so every SDK reports the same ``reason``.
-The profile is only decoded after the signature, claims, time window and hash
-are accepted. No network, file or environment access happens here.
+Checks run in a fixed precedence so every SDK reports the same ``reason``;
+the Ed25519 header is verified first and its reason wins. The profile is only
+decoded after every required signature, its claims, time window and hash are
+accepted. No network, file or environment access happens here.
 """
 
 import base64
@@ -25,15 +29,24 @@ from myc_http_tools.exceptions import ProfileDecodingError, ProfileSignatureErro
 from myc_http_tools.functions.decode_and_decompress_profile_from_base64 import (
     decode_and_decompress_profile_from_base64_robust,
 )
+from myc_http_tools.functions.decode_unpadded_base64url import (
+    decode_unpadded_base64url,
+)
+from myc_http_tools.functions.verify_ml_dsa_65_signature import (
+    verify_ml_dsa_65_signature,
+)
 from myc_http_tools.models.profile import Profile
+from myc_http_tools.profile_signature_scheme import (
+    CLASSICAL_SCHEME,
+    POST_QUANTUM_SCHEME,
+    ProfileSignatureScheme,
+)
 from myc_http_tools.profile_signature_verifier import (
     ProfileSignatureVerifier,
     is_canonical_key_version,
 )
-from myc_http_tools.settings import (
-    MAX_PROFILE_SIGNATURE_BYTES,
-    MAX_SAFE_TIMESTAMP_SECONDS,
-)
+from myc_http_tools.settings import MAX_SAFE_TIMESTAMP_SECONDS
+from myc_http_tools.trusted_profile_keys import TrustedProfileKeys
 
 _FORBIDDEN_HEADER_MEMBERS = ("crit", "b64", "jku", "jwk", "x5u", "x5c")
 _ENCODED_DIGEST_LENGTH = 43
@@ -54,11 +67,13 @@ def _decode_segment(segment: str) -> Optional[dict]:
     return value if isinstance(value, dict) else None
 
 
-def _split_token(signature_header: str) -> list[str]:
+def _split_token(
+    signature_header: str, scheme: ProfileSignatureScheme
+) -> list[str]:
     if signature_header == "":
-        raise _reject("missing_signature")
+        raise _reject(scheme.missing_reason)
 
-    oversized = len(signature_header.encode("utf-8")) > MAX_PROFILE_SIGNATURE_BYTES
+    oversized = len(signature_header.encode("utf-8")) > scheme.max_bytes
     parts = signature_header.split(".")
     if oversized or len(parts) != 3:
         raise _reject("malformed_signature")
@@ -66,36 +81,51 @@ def _split_token(signature_header: str) -> list[str]:
     return parts
 
 
-def _select_key(header: dict, verifier: ProfileSignatureVerifier) -> Any:
-    if header.get("alg") != "EdDSA":
+def _select_key(
+    header: dict, scheme: ProfileSignatureScheme, keys: TrustedProfileKeys
+) -> Any:
+    if header.get("alg") != scheme.algorithm:
         raise _reject("unsupported_algorithm")
 
     if any(member in header for member in _FORBIDDEN_HEADER_MEMBERS):
         raise _reject("malformed_signature")
 
     kid = header.get("kid")
-    is_known = (
-        isinstance(kid, str)
-        and is_canonical_key_version(kid)
-        and kid in verifier.public_keys
-    )
-    if not is_known:
+    if not (isinstance(kid, str) and is_canonical_key_version(kid)):
         raise _reject("unknown_key")
 
-    return verifier.public_keys[kid]
+    key = keys.key_for(kid, scheme.algorithm)
+    if key is None:
+        raise _reject("unknown_key")
+
+    return key
 
 
-def _verify_jws(signature_header: str, key: Any) -> bytes:
+def _verify_classical_jws(signature_header: str, key: Any) -> bytes:
     import jwt
 
     try:
         return jwt.api_jws.PyJWS().decode(
-            signature_header, key=key, algorithms=["EdDSA"]
+            signature_header, key=key, algorithms=[CLASSICAL_SCHEME.algorithm]
         )
     except jwt.exceptions.InvalidSignatureError as error:
         raise _reject("invalid_signature") from error
     except jwt.exceptions.InvalidTokenError as error:
         raise _reject("malformed_signature") from error
+
+
+def _verify_post_quantum_jws(parts: list[str], public_key: bytes) -> bytes:
+    """PyJWT has no ML-DSA: the signing input is verified directly."""
+    payload = decode_unpadded_base64url(parts[1])
+    signature = decode_unpadded_base64url(parts[2])
+    if payload is None or signature is None:
+        raise _reject("malformed_signature")
+
+    message = f"{parts[0]}.{parts[1]}".encode("utf-8")
+    if not verify_ml_dsa_65_signature(public_key, message, signature):
+        raise _reject("invalid_signature")
+
+    return payload
 
 
 def _is_safe_timestamp(value: Any) -> bool:
@@ -169,14 +199,43 @@ def _check_claims(
         raise _reject("audience_mismatch")
 
 
+def _verify_signature_header(
+    profile_header: str,
+    signature_header: str,
+    scheme: ProfileSignatureScheme,
+    verifier: ProfileSignatureVerifier,
+    now_seconds: Optional[int],
+) -> None:
+    """The checks both schemes share, in the precedence of the contract."""
+    parts = _split_token(signature_header, scheme)
+    header = _decode_segment(parts[0])
+    if header is None:
+        raise _reject("malformed_signature")
+
+    key = _select_key(header, scheme, verifier.keys)
+    if scheme is POST_QUANTUM_SCHEME:
+        payload = _verify_post_quantum_jws(parts, key)
+    else:
+        payload = _verify_classical_jws(signature_header, key)
+
+    claims = _parse_claims(payload)
+    _check_claims(claims, profile_header, verifier, _resolve_now(now_seconds))
+
+
 def verify_profile_signature(
     profile_header: str,
     signature_header: str,
     verifier: ProfileSignatureVerifier,
     *,
+    post_quantum_signature_header: Optional[str] = None,
     now_seconds: Optional[int] = None,
 ) -> None:
-    """Verify that ``signature_header`` authenticates ``profile_header``.
+    """Verify that the signature headers authenticate ``profile_header``.
+
+    The Ed25519 signature is always required. Under the ``dual`` policy the
+    ML-DSA-65 one (``post_quantum_signature_header``, ``None`` when the
+    request has no such header) is required as well and checked by the same
+    rules; under ``classical`` it is ignored.
 
     Raises ``ProfileSignatureError`` with a stable ``reason`` on rejection.
     Raises ``ValueError`` for an invalid verifier clock (internal error).
@@ -185,15 +244,23 @@ def verify_profile_signature(
     if profile_header == "":
         raise _reject("missing_profile")
 
-    parts = _split_token(signature_header)
-    header = _decode_segment(parts[0])
-    if header is None:
-        raise _reject("malformed_signature")
+    _verify_signature_header(
+        profile_header,
+        signature_header,
+        CLASSICAL_SCHEME,
+        verifier,
+        now_seconds,
+    )
+    if not verifier.policy.requires_post_quantum:
+        return
 
-    key = _select_key(header, verifier)
-    payload = _verify_jws(signature_header, key)
-    claims = _parse_claims(payload)
-    _check_claims(claims, profile_header, verifier, _resolve_now(now_seconds))
+    _verify_signature_header(
+        profile_header,
+        post_quantum_signature_header or "",
+        POST_QUANTUM_SCHEME,
+        verifier,
+        now_seconds,
+    )
 
 
 def verify_and_decode_profile(
@@ -201,11 +268,16 @@ def verify_and_decode_profile(
     signature_header: str,
     verifier: ProfileSignatureVerifier,
     *,
+    post_quantum_signature_header: Optional[str] = None,
     now_seconds: Optional[int] = None,
 ) -> Profile:
-    """Verify the signature, then decode the profile (``invalid_profile``)."""
+    """Verify the signatures, then decode the profile (``invalid_profile``)."""
     verify_profile_signature(
-        profile_header, signature_header, verifier, now_seconds=now_seconds
+        profile_header,
+        signature_header,
+        verifier,
+        post_quantum_signature_header=post_quantum_signature_header,
+        now_seconds=now_seconds,
     )
 
     try:

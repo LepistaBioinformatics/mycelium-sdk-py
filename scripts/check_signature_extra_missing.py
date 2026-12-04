@@ -31,3 +31,16 @@ except ProfileSignatureConfigurationError as error:
     print("ok: missing extra reported as a configuration error")
 else:
     sys.exit("enabled verification without the extra did not raise")
+
+try:
+    load_profile_signature_verifier_from_env(
+        {
+            "MYCELIUM_JWKS_URL": "https://gateway.test/jwks.json",
+            "MYC_PROFILE_SIGNATURE_AUDIENCE": "svc",
+            "MYC_PROFILE_SIGNATURE_POLICY": "dual",
+        }
+    )
+except ProfileSignatureConfigurationError:
+    print("ok: dual policy without the extra is a configuration error")
+else:
+    sys.exit("dual policy without the extra did not raise")

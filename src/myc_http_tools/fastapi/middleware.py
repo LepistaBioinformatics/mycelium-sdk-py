@@ -7,7 +7,9 @@ Base64-encoded and ZSTD-compressed in the 'x-mycelium-profile' header.
 Signature verification: when ``MYCELIUM_JWKS_URL`` is configured, all four
 entry points verify ``x-mycelium-profile-signature`` with the keys published
 by the gateway before decoding, and reject failures with 403 in every
-environment (see ``enforce_profile_signature``). Without that configuration
+environment (see ``enforce_profile_signature``). With
+``MYC_PROFILE_SIGNATURE_POLICY=dual`` they also require and verify
+``x-mycelium-profile-signature-pq`` (ML-DSA-65). Without that configuration
 the behavior below is unchanged, and a signed profile logs one warning.
 """
 
@@ -21,6 +23,7 @@ from myc_http_tools.models.profile import Profile
 from myc_http_tools.settings import (
     DEFAULT_PROFILE_KEY,
     DEFAULT_PROFILE_SIGNATURE_KEY,
+    DEFAULT_PROFILE_SIGNATURE_PQ_KEY,
 )
 
 try:
@@ -115,9 +118,13 @@ def get_profile_from_request(request: Request) -> Optional[Profile]:
         )
 
     verifier = active_verifier()
-    profile_values, signature_values = header_values_from_request(request)
+    profile_values, signature_values, post_quantum_values = (
+        header_values_from_request(request)
+    )
     if verifier is not None:
-        return verified_profile(profile_values, signature_values, verifier)
+        return verified_profile(
+            profile_values, signature_values, post_quantum_values, verifier
+        )
 
     note_unverified_signature(signature_values)
     environment = os.getenv("ENVIRONMENT", "development")
@@ -221,13 +228,19 @@ async def _enforce_signature_in_middleware(request: Request):
     """
     try:
         verifier = active_verifier()
-        profile_values, signature_values = header_values_from_request(request)
+        profile_values, signature_values, post_quantum_values = (
+            header_values_from_request(request)
+        )
         if verifier is None:
             note_unverified_signature(signature_values)
             return False, None
 
         request.state.profile = await run_in_threadpool(
-            verified_profile, profile_values, signature_values, verifier
+            verified_profile,
+            profile_values,
+            signature_values,
+            post_quantum_values,
+            verifier,
         )
     except HTTPException as error:
         return True, JSONResponse(
@@ -244,7 +257,10 @@ def get_profile_from_header(
     signature_header: Annotated[
         str | None, Header(alias=DEFAULT_PROFILE_SIGNATURE_KEY)
     ] = None,
-    request: Request = None,
+    request: Request = None,  # type: ignore[assignment]
+    post_quantum_signature_header: Annotated[
+        str | None, Header(alias=DEFAULT_PROFILE_SIGNATURE_PQ_KEY)
+    ] = None,
 ) -> Profile | None:
     """FastAPI dependency to extract profile from x-mycelium-profile header.
 
@@ -270,11 +286,16 @@ def get_profile_from_header(
         )
 
     verifier = active_verifier()
-    profile_values, signature_values = header_values(
-        request, profile_header, signature_header
+    profile_values, signature_values, post_quantum_values = header_values(
+        request,
+        profile_header,
+        signature_header,
+        post_quantum_signature_header,
     )
     if verifier is not None:
-        return verified_profile(profile_values, signature_values, verifier)
+        return verified_profile(
+            profile_values, signature_values, post_quantum_values, verifier
+        )
 
     note_unverified_signature(signature_values)
 
@@ -322,7 +343,10 @@ def get_profile_from_header_required(
     signature_header: Annotated[
         str | None, Header(alias=DEFAULT_PROFILE_SIGNATURE_KEY)
     ] = None,
-    request: Request = None,
+    request: Request = None,  # type: ignore[assignment]
+    post_quantum_signature_header: Annotated[
+        str | None, Header(alias=DEFAULT_PROFILE_SIGNATURE_PQ_KEY)
+    ] = None,
 ) -> Profile:
     """FastAPI dependency to extract profile from x-mycelium-profile header (required).
 
@@ -347,11 +371,16 @@ def get_profile_from_header_required(
         )
 
     verifier = active_verifier()
-    profile_values, signature_values = header_values(
-        request, profile_header, signature_header
+    profile_values, signature_values, post_quantum_values = header_values(
+        request,
+        profile_header,
+        signature_header,
+        post_quantum_signature_header,
     )
     if verifier is not None:
-        return verified_profile(profile_values, signature_values, verifier)
+        return verified_profile(
+            profile_values, signature_values, post_quantum_values, verifier
+        )
 
     note_unverified_signature(signature_values)
 

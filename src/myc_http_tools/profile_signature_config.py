@@ -2,7 +2,11 @@
 
 Verification is opt-in per service: it is enabled when ``MYCELIUM_JWKS_URL``
 is set. The trusted keys are then downloaded from the gateway profile JWKS;
-``MYC_PROFILE_SIGNATURE_AUDIENCE`` becomes required. Nothing is read at import
+``MYC_PROFILE_SIGNATURE_AUDIENCE`` becomes required.
+``MYC_PROFILE_SIGNATURE_POLICY`` (``classical`` by default, or ``dual``)
+decides whether the gateway's ML-DSA-65 signature is required as well; ``dual``
+on a runtime that cannot verify ML-DSA-65 is a configuration error, never a
+fallback to ``classical``. Nothing is read at import
 time, so ``load_dotenv()`` (or any late environment setup) called after
 importing this package is honored.
 
@@ -28,6 +32,9 @@ import threading
 from typing import Mapping, Optional
 
 from myc_http_tools.exceptions import ProfileSignatureConfigurationError
+from myc_http_tools.functions.verify_ml_dsa_65_signature import (
+    ml_dsa_65_is_available,
+)
 from myc_http_tools.profile_jwks import (
     JwksProfileSignatureVerifier,
     ProfileJwksFetcher,
@@ -35,9 +42,7 @@ from myc_http_tools.profile_jwks import (
     ProfileKeyStore,
     fetch_profile_jwks,
 )
-from myc_http_tools.profile_jwks.trusted_profile_keys import (
-    require_verification_dependencies,
-)
+from myc_http_tools.profile_signature_policy import ProfileSignaturePolicy
 from myc_http_tools.profile_signature_verifier import (  # noqa: F401
     ProfileSignatureVerifier,
     is_canonical_key_version,
@@ -49,12 +54,17 @@ from myc_http_tools.settings import (
     PROFILE_JWKS_REFETCH_COOLDOWN_SECONDS,
     PROFILE_JWKS_URL_ENV,
     PROFILE_SIGNATURE_AUDIENCE_ENV,
+    PROFILE_SIGNATURE_POLICY_ENV,
     PROFILE_SIGNATURE_TOLERANCE_ENV,
 )
 
 logger = logging.getLogger(__name__)
 
 _CANONICAL_POSITIVE = re.compile(r"^[1-9][0-9]*$")
+_INSTALL_HINT = (
+    "Install the optional verification dependencies with: "
+    "pip install 'mycelium-http-tools[signature]'"
+)
 
 
 def _parse_tolerance(environ: Mapping[str, str]) -> int:
@@ -102,6 +112,31 @@ def _parse_insecure_switch(environ: Mapping[str, str]) -> bool:
     )
 
 
+def _require_verification_dependencies() -> None:
+    """Configuration error when the ``signature`` extra is absent."""
+    try:
+        import cryptography.hazmat.primitives.asymmetric.ed25519  # noqa: F401
+        import jwt  # noqa: F401
+    except ImportError as error:
+        raise ProfileSignatureConfigurationError(
+            f"{PROFILE_JWKS_URL_ENV} is set but verification dependencies "
+            f"are missing. {_INSTALL_HINT}"
+        ) from error
+
+
+def _require_post_quantum_verification() -> None:
+    """Configuration error when ``dual`` cannot be honored here."""
+    if ml_dsa_65_is_available():
+        return
+
+    raise ProfileSignatureConfigurationError(
+        f"{PROFILE_SIGNATURE_POLICY_ENV} is dual but this runtime cannot "
+        "verify ML-DSA-65: it needs cryptography 48 or later on a backend "
+        "with ML-DSA. Upgrade with: "
+        "pip install --upgrade 'mycelium-http-tools[signature]'"
+    )
+
+
 def load_profile_signature_verifier_from_env(
     environ: Optional[Mapping[str, str]] = None,
     *,
@@ -119,6 +154,9 @@ def load_profile_signature_verifier_from_env(
 
     tolerance = _parse_tolerance(source)
     audience = _parse_audience(source)
+    policy = ProfileSignaturePolicy.from_variable(
+        source.get(PROFILE_SIGNATURE_POLICY_ENV)
+    )
     allow_insecure_http = _parse_insecure_switch(source)
 
     raw_url = source.get(PROFILE_JWKS_URL_ENV)
@@ -132,14 +170,17 @@ def load_profile_signature_verifier_from_env(
             f"{PROFILE_JWKS_URL_ENV} is set"
         )
 
-    require_verification_dependencies(PROFILE_JWKS_URL_ENV)
+    _require_verification_dependencies()
+    if policy.requires_post_quantum:
+        _require_post_quantum_verification()
+
     store = ProfileKeyStore(
         url,
         fetcher or fetch_profile_jwks,
         PROFILE_JWKS_REFETCH_COOLDOWN_SECONDS,
     )
 
-    return JwksProfileSignatureVerifier(store, tolerance, audience)
+    return JwksProfileSignatureVerifier(store, tolerance, audience, policy)
 
 
 # ? ---------------------------------------------------------------------------

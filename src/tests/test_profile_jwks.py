@@ -72,9 +72,9 @@ def outcome(document: str):
     try:
         keys = trusted_profile_keys_from_jwks(document.encode("utf-8"))
     except ProfileSignatureConfigurationError:
-        return "invalid_jwks", []
+        return "invalid_jwks", [], []
 
-    return "valid", sorted(keys)
+    return "valid", sorted(keys.classical), sorted(keys.post_quantum)
 
 
 @pytest.mark.parametrize("vector", VECTORS, ids=[v["name"] for v in VECTORS])
@@ -82,6 +82,7 @@ def test_jwks_vector(vector):
     assert outcome(vector["document"]) == (
         vector["expected"],
         vector["expectedKids"],
+        vector["expectedPostQuantumKids"],
     )
 
 
@@ -118,7 +119,30 @@ def test_jwks_url_vector(case):
 
 
 def test_published_document_parses_with_both_keys():
-    assert outcome(CONTRACT["published"]) == ("valid", ["1", "2"])
+    assert outcome(CONTRACT["published"]) == ("valid", ["1", "2"], [])
+
+
+def test_published_dual_document_parses_with_two_keys_per_kid():
+    assert outcome(CONTRACT["publishedDual"]) == (
+        "valid",
+        ["1", "2"],
+        ["1", "2"],
+    )
+
+
+def test_post_quantum_keys_are_read_without_ml_dsa_support(monkeypatch):
+    """A classical verifier on an older runtime still reads a dual key set."""
+    import sys
+
+    monkeypatch.setitem(
+        sys.modules, "cryptography.hazmat.primitives.asymmetric.mldsa", None
+    )
+
+    assert outcome(CONTRACT["publishedDual"]) == (
+        "valid",
+        ["1", "2"],
+        ["1", "2"],
+    )
 
 
 def test_contract_constants_match_the_sdk():
@@ -472,7 +496,7 @@ def test_an_empty_store_waits_for_the_first_fetch_in_progress():
 
     assert waited, "no keys yet: the request waits for the fetch"
     assert gateway.fetches == 1
-    assert sorted(store.current()[0]) == ["1"]
+    assert sorted(store.current()[0].classical) == ["1"]
 
 
 def test_an_unknown_kid_waits_for_a_refresh_in_progress():
@@ -518,7 +542,7 @@ def test_a_set_expired_for_a_day_is_no_longer_trusted():
     assert verify(target, "1").is_staff, "still within the stale window"
 
     now[0] = 1600.0 + PROFILE_JWKS_MAX_STALE_SECONDS
-    assert dict(store.current()[0]) == {}
+    assert len(store.current()[0]) == 0
     with pytest.raises(ProfileSignatureError) as rejected:
         verify(target, "1")
     assert rejected.value.reason == "unknown_key"
@@ -613,7 +637,7 @@ def local(base: str, path: str) -> ProfileJwksUrl:
 def test_fetches_the_set_and_its_cache_lifetime_over_http(local_gateway):
     fetched = fetch_profile_jwks(local(local_gateway, ""))
 
-    assert sorted(fetched.keys) == ["1", "2"]
+    assert sorted(fetched.keys.classical) == ["1", "2"]
     assert fetched.max_age_seconds == 600
 
 

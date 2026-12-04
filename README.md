@@ -16,6 +16,9 @@ contract (`perm` serialized as `"read"`/`"write"`).
 - Python **>= 3.12**
 - The `fastapi` extra pulls in `zstandard` (required to decode/encode compressed profiles)
   and `fastapi`; the `signature` extra also pulls in `zstandard`
+- The `signature` extra requires `cryptography` **>= 48.0.0** (already a dependency of
+  `PyJWT[crypto]`; no new package): it is the first release whose wheels verify ML-DSA-65,
+  needed by the `dual` signature policy
 
 ## Install
 
@@ -26,7 +29,7 @@ pip install mycelium-http-tools
 # With the FastAPI adapter (+ zstandard)
 pip install mycelium-http-tools[fastapi]
 
-# With profile signature verification (PyJWT[crypto] + zstandard)
+# With profile signature verification (PyJWT[crypto] + cryptography>=48 + zstandard)
 pip install mycelium-http-tools[fastapi,signature]
 
 # Development (all extras + tooling)
@@ -170,6 +173,8 @@ export MYCELIUM_JWKS_URL="https://gateway.internal/.well-known/mycelium-profile-
 export MYC_PROFILE_SIGNATURE_AUDIENCE=billing-api
 # Optional: accepted clock skew, both directions (default 60 seconds, 1..300)
 export MYC_PROFILE_SIGNATURE_TOLERANCE_SECONDS=60
+# Optional: which signatures are required, classical (default) or dual
+# export MYC_PROFILE_SIGNATURE_POLICY=dual
 # Local development only: accept an http:// JWKS URL (logs a warning)
 # export MYCELIUM_JWKS_ALLOW_INSECURE_HTTP=true
 ```
@@ -205,7 +210,9 @@ With `MYCELIUM_JWKS_URL` set, the four FastAPI entry points
 `get_profile_from_header`, `get_profile_from_header_required`) verify before
 decoding and answer **403** `Unable to verify Mycelium profile` on any
 signature rejection, **in every `ENVIRONMENT`**: the development leniency never applies to
-a failed signature. Duplicate profile/signature headers are rejected. Without
+a failed signature. Duplicate profile/signature headers are rejected.
+Under the `dual` policy they also require `x-mycelium-profile-signature-pq`
+(see below). Without
 that variable nothing changes, except that a signed profile logs one warning
 per process (`MYCELIUM_JWKS_URL` is not set, so nothing is verified). The
 required header dependency preserves FastAPI 422 when the profile header is
@@ -225,14 +232,22 @@ Key handling follows the gateway contract (`jwks-vectors.json`):
   stops being trusted and requests fail closed until a refresh succeeds;
 - while keys are cached, a request never waits for a refresh another request
   already started: it verifies with the cached set;
-- the fetch is bounded (5 seconds in total, 64 KiB, redirects never followed)
-  and a set with private material, another key type, a wrong key length or
-  a non-canonical/repeated `kid` is refused as a whole.
+- the fetch is bounded (5 seconds in total, 64 KiB, redirects never followed);
+- one `kid` names up to two keys, told apart by algorithm: Ed25519
+  (`kty: OKP`) and ML-DSA-65 (`kty: AKP`, `alg: ML-DSA-65`, RFC 9964). Each
+  entry is read strictly, and an entry that is not exactly one of the two
+  forms (private material, another key type or parameter set, a wrong key
+  length, a non-canonical `kid`, a `use` other than `sig`) is **skipped**; a
+  `kid` listed twice for the same algorithm is trusted for neither. The
+  document is refused only when it is not a key set or no usable key is
+  left. (Before 0.5.0 a single such entry refused the whole document, so
+  older SDKs refuse the key set of a gateway that signs twice.)
 
 Any present but invalid setting (non-`https` URL without the development
-switch, URL with credentials, missing audience, invalid tolerance, a value
-other than `true`/`false` for the switch, missing `signature` extra) is a
-configuration error, never "verification disabled". Tolerance must be an
+switch, URL with credentials, missing audience, invalid tolerance, a policy
+other than `classical`/`dual`, a value other than `true`/`false` for the
+switch, missing `signature` extra, `dual` on a runtime that cannot verify
+ML-DSA-65) is a configuration error, never "verification disabled". Tolerance must be an
 integer between 1 and 300 (seconds), matching the other SDKs. The JWKS URL
 comes only from configuration, never from a request.
 
@@ -248,11 +263,48 @@ if verifier is None:
 # optional: download the keys now (raises ProfileJwksFetchError);
 # otherwise they are downloaded on the first verify_and_decode call
 verifier.prefetch()
-profile = verifier.verify_and_decode(profile_header, signature_header)
+profile = verifier.verify_and_decode(
+    profile_header,
+    signature_header,
+    # value of x-mycelium-profile-signature-pq, or None when absent:
+    # required under the dual policy, ignored under classical
+    post_quantum_signature_header,
+)
 ```
 
 `verify_and_decode` may block while keys are (re)fetched; call it from a
 worker thread in async code.
+
+### Post-quantum signatures (`dual` policy)
+
+A gateway configured with `postQuantumSignatures = "dual"` signs every profile
+twice: the Ed25519 signature above, plus `x-mycelium-profile-signature-pq`, a
+second compact JWS over the same `{iat, ph, aud}` claims with
+`alg: ML-DSA-65` (FIPS 204, pure ML-DSA with an empty context) and the key
+version as `kid`. Its ML-DSA-65 public keys are published in the same JWKS.
+
+`MYC_PROFILE_SIGNATURE_POLICY` decides what this service requires:
+
+| Policy | Behavior |
+|---|---|
+| `classical` (default) | Only `x-mycelium-profile-signature` is verified, exactly as before. `x-mycelium-profile-signature-pq` is **never read**: an absent, invalid or repeated value cannot refuse a request. |
+| `dual` | The Ed25519 signature is verified first (its rejection reason wins), then the ML-DSA-65 one by the same rules, against the ML-DSA-65 key of its own `kid` (the two `kid`s need not be equal) and a limit of 8192 bytes. An absent or empty header is rejected (`missing_post_quantum_signature`), a repeated one too (`duplicate_header`). Each header accepts one algorithm only, so neither signature can stand in for the other. An unknown `kid` in either header triggers the JWKS refetch described above. |
+
+The value is trimmed; anything other than `classical` or `dual` is a
+configuration error. `dual` needs ML-DSA-65 verification from `cryptography`
+(48.0.0 or later, on a backend with ML-DSA such as the OpenSSL 3.5+ of the
+official wheels): when it is unavailable, `configure_profile_signature()`
+raises `ProfileSignatureConfigurationError` at startup; it never falls back
+to `classical`.
+
+> **Upgrade order is mandatory.**
+> 1. Upgrade every service to this SDK version, keeping the default
+>    `classical` policy. From 0.5.0 the SDK accepts the JWKS of a gateway
+>    that signs twice; older versions refuse it and reject every request.
+> 2. Switch the gateway to `postQuantumSignatures = "dual"`.
+> 3. Set `MYC_PROFILE_SIGNATURE_POLICY=dual` in each service.
+>
+> To roll back, undo the steps in reverse order.
 
 Limits (by design): a captured valid pair can be replayed to the same service
 during the tolerance window; only `x-mycelium-profile` is signed, so derive
@@ -266,8 +318,8 @@ All SDK errors extend `MyceliumError` (`message`, `code`, `exp_true`):
 
 | Error | Code | Raised by |
 |---|---|---|
-| `ProfileSignatureError` | `MYC_PROFILE_SIGNATURE_INVALID` | `verify_profile_signature` / `verify_and_decode_profile` (carries a log-safe `reason`) |
-| `ProfileSignatureConfigurationError` | `MYC_PROFILE_SIGNATURE_CONFIG_INVALID` | Invalid `MYCELIUM_JWKS_*` / `MYC_PROFILE_SIGNATURE_*` setting, or an unsafe JWKS |
+| `ProfileSignatureError` | `MYC_PROFILE_SIGNATURE_INVALID` | `verify_profile_signature` / `verify_and_decode_profile` (carries a log-safe `reason`, e.g. `invalid_signature` or `missing_post_quantum_signature`) |
+| `ProfileSignatureConfigurationError` | `MYC_PROFILE_SIGNATURE_CONFIG_INVALID` | Invalid `MYCELIUM_JWKS_*` / `MYC_PROFILE_SIGNATURE_*` setting, `dual` policy without ML-DSA-65 support, or a JWKS with no usable key |
 | `ProfileJwksFetchError` | `MYC_PROFILE_JWKS_FETCH_FAILED` | The gateway JWKS could not be downloaded (`prefetch=True` at startup: abort) |
 | `ProfileDecodingError` | `MYC00020` | `decode_and_decompress_profile_from_base64` on any decode failure |
 | `InsufficientLicensesError` | `MYC00019` | `get_related_account_or_error()` when licensed resources are present but empty |

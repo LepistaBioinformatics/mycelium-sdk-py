@@ -2,6 +2,10 @@ DEFAULT_PROFILE_KEY = "x-mycelium-profile"
 
 DEFAULT_PROFILE_SIGNATURE_KEY = "x-mycelium-profile-signature"
 
+# Second signature of the same profile (ML-DSA-65), sent by a gateway with
+# ``postQuantumSignatures = "dual"``. Read only under the ``dual`` policy.
+DEFAULT_PROFILE_SIGNATURE_PQ_KEY = "x-mycelium-profile-signature-pq"
+
 # URL of the gateway profile JWKS. Its presence enables verification.
 PROFILE_JWKS_URL_ENV = "MYCELIUM_JWKS_URL"
 
@@ -43,6 +47,12 @@ DEFAULT_PROFILE_SIGNATURE_TOLERANCE_SECONDS = 60
 MAX_PROFILE_SIGNATURE_TOLERANCE_SECONDS = 300
 
 MAX_PROFILE_SIGNATURE_BYTES = 4096
+
+# An ML-DSA-65 signature alone is 4412 Base64URL characters.
+MAX_PROFILE_SIGNATURE_PQ_BYTES = 8192
+
+# Which signatures are required: ``classical`` (default) or ``dual``.
+PROFILE_SIGNATURE_POLICY_ENV = "MYC_PROFILE_SIGNATURE_POLICY"
 
 # Largest accepted decompressed profile (8 MiB). A header of a few kilobytes
 # can declare hundreds of megabytes of output, so the decoder stops here

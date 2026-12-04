@@ -68,7 +68,7 @@ class ProfileSignatureError(MyceliumError):
     """Raised when a profile signature fails verification.
 
     ``reason`` is a stable, log-safe identifier (for example
-    ``timestamp_out_of_tolerance``). It must not be returned to clients:
+    ``timestamp_out_of_tolerance`` or ``missing_post_quantum_signature``). It must not be returned to clients:
     HTTP integrations answer with a generic message.
     """
 

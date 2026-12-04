@@ -18,8 +18,7 @@ Thread-safe and blocking (the fetch uses the standard library).
 import logging
 import threading
 import time
-from types import MappingProxyType
-from typing import Any, Callable, Mapping, Optional
+from typing import Callable, Optional
 
 from myc_http_tools.profile_jwks.fetch_profile_jwks import FetchedProfileJwks
 from myc_http_tools.profile_jwks.profile_jwks_url import ProfileJwksUrl
@@ -27,6 +26,7 @@ from myc_http_tools.settings import (
     PROFILE_JWKS_EMPTY_RETRY_SECONDS,
     PROFILE_JWKS_MAX_STALE_SECONDS,
 )
+from myc_http_tools.trusted_profile_keys import TrustedProfileKeys
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +47,7 @@ class ProfileKeyStore:
         self._clock = clock
         self._state = threading.Lock()
         self._refresh = threading.Lock()
-        self._keys: Mapping[str, Any] = MappingProxyType({})
+        self._keys = TrustedProfileKeys()
         self._generation = 0
         self._fresh_until: Optional[float] = None
         self._last_attempt: Optional[float] = None
@@ -56,7 +56,7 @@ class ProfileKeyStore:
     def url(self) -> ProfileJwksUrl:
         return self._url
 
-    def current(self) -> tuple[Mapping[str, Any], int]:
+    def current(self) -> tuple[TrustedProfileKeys, int]:
         """The trusted keys now, and the generation they belong to."""
         with self._state:
             outlived = (
@@ -65,7 +65,7 @@ class ProfileKeyStore:
                 >= self._fresh_until + PROFILE_JWKS_MAX_STALE_SECONDS
             )
             if outlived:
-                return MappingProxyType({}), self._generation
+                return TrustedProfileKeys(), self._generation
 
             return self._keys, self._generation
 
@@ -153,6 +153,6 @@ class ProfileKeyStore:
                 self._last_attempt = self._clock()
 
         with self._state:
-            self._keys = MappingProxyType(dict(fetched.keys))
+            self._keys = fetched.keys
             self._generation += 1
             self._fresh_until = self._clock() + fetched.max_age_seconds
