@@ -18,7 +18,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any
 
 from myc_http_tools.exceptions import ProfileJwksFetchError
 from myc_http_tools.profile_jwks.profile_jwks_url import ProfileJwksUrl
@@ -32,13 +32,14 @@ from myc_http_tools.settings import (
     PROFILE_JWKS_FETCH_TIMEOUT_SECONDS,
     PROFILE_JWKS_MAX_BYTES,
 )
+from myc_http_tools.trusted_profile_keys import TrustedProfileKeys
 
 
 @dataclass(frozen=True)
 class FetchedProfileJwks:
     """A key set read from the gateway, with how long it may be cached."""
 
-    keys: Mapping[str, Any]
+    keys: TrustedProfileKeys
     max_age_seconds: int
 
 

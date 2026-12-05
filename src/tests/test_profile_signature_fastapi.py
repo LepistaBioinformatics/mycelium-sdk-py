@@ -29,6 +29,7 @@ from myc_http_tools.profile_signature_config import (
 from myc_http_tools.settings import (
     DEFAULT_PROFILE_KEY,
     DEFAULT_PROFILE_SIGNATURE_KEY,
+    DEFAULT_PROFILE_SIGNATURE_PQ_KEY,
 )
 
 CONTRACT = json.loads(
@@ -39,6 +40,17 @@ CONTRACT = json.loads(
 VECTORS = {vector["name"]: vector for vector in CONTRACT["vectors"]}
 VALID = VECTORS["valid_v1"]
 ACCOUNT = CONTRACT["expectedValidProfile"]["accId"]
+
+DUAL_CONTRACT = json.loads(
+    (
+        Path(__file__).parent
+        / "mock"
+        / "profile-signature"
+        / "dual-vectors.json"
+    ).read_text(encoding="utf-8")
+)
+DUAL_VECTORS = {vector["name"]: vector for vector in DUAL_CONTRACT["vectors"]}
+VALID_DUAL = DUAL_VECTORS["valid_dual"]
 
 ENTRY_POINTS = ["request", "middleware", "header", "header_required"]
 
@@ -311,3 +323,164 @@ def test_disabled_without_signature_does_not_warn(disabled, calls, caplog):
         assert get(build_app("request", calls), headers).status_code == 200
 
     assert "MYCELIUM_JWKS_URL" not in caplog.text
+
+
+# ? ---------------------------------------------------------------------------
+# ? Policy: the post-quantum signature header
+# ? ---------------------------------------------------------------------------
+
+
+def gateway_publishing_dual_keys(_url):
+    return FetchedProfileJwks(
+        keys=trusted_profile_keys_from_jwks(
+            DUAL_CONTRACT["keySets"]["dual"].encode("utf-8")
+        ),
+        max_age_seconds=600,
+    )
+
+
+def enable_policy(name: str, monkeypatch) -> None:
+    """Verification enabled under one policy, at the dual vectors' instant."""
+    import sys
+
+    module = sys.modules["myc_http_tools.functions.verify_profile_signature"]
+    monkeypatch.setattr(
+        module.time, "time", lambda: float(VALID_DUAL["nowSeconds"])
+    )
+    configure_profile_signature(
+        {
+            "MYCELIUM_JWKS_URL": "https://gateway.test/jwks.json",
+            "MYC_PROFILE_SIGNATURE_AUDIENCE": VALID_DUAL["expectedAudience"],
+            "MYC_PROFILE_SIGNATURE_POLICY": name,
+        },
+        fetcher=gateway_publishing_dual_keys,
+    )
+
+
+@pytest.fixture(params=["classical", "dual"])
+def policy(request, monkeypatch):
+    enable_policy(request.param, monkeypatch)
+    yield request.param
+    reset_profile_signature_configuration()
+
+
+@pytest.fixture
+def dual(monkeypatch):
+    enable_policy("dual", monkeypatch)
+    yield
+    reset_profile_signature_configuration()
+
+
+def dual_headers(post_quantum_values):
+    return [
+        (DEFAULT_PROFILE_KEY, VALID_DUAL["profileHeader"]),
+        (DEFAULT_PROFILE_SIGNATURE_KEY, VALID_DUAL["signature"]),
+    ] + [
+        (DEFAULT_PROFILE_SIGNATURE_PQ_KEY, value)
+        for value in post_quantum_values
+    ]
+
+
+VALID_PQ = VALID_DUAL["postQuantumSignature"]
+
+# Post-quantum header values -> whether the ``dual`` policy accepts them.
+# The ``classical`` policy never reads the header: it accepts every case.
+POST_QUANTUM_CASES = {
+    "valid": ([VALID_PQ], True),
+    "absent": ([], False),
+    "empty": ([""], False),
+    "garbage": (["garbage"], False),
+    "duplicated": ([VALID_PQ, VALID_PQ], False),
+    "corrupted": (
+        [
+            DUAL_VECTORS["invalid_post_quantum_signature_corrupted"][
+                "postQuantumSignature"
+            ]
+        ],
+        False,
+    ),
+    "eddsa_token": ([VALID_DUAL["signature"]], False),
+}
+
+
+@pytest.mark.parametrize("case", sorted(POST_QUANTUM_CASES))
+@pytest.mark.parametrize("entry_point", ENTRY_POINTS)
+def test_post_quantum_header_is_enforced_only_under_the_dual_policy(
+    policy, calls, entry_point, case
+):
+    post_quantum_values, dual_accepts = POST_QUANTUM_CASES[case]
+
+    response = get(
+        build_app(entry_point, calls), dual_headers(post_quantum_values)
+    )
+
+    if policy == "classical" or dual_accepts:
+        assert response.status_code == 200
+        assert response.json() == {"accId": ACCOUNT}
+        assert calls["count"] == 1
+        return
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Unable to verify Mycelium profile"}
+    assert calls["count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("post_quantum_values", "reason"),
+    [
+        ([], "missing_post_quantum_signature"),
+        ([""], "missing_post_quantum_signature"),
+        ([VALID_PQ, VALID_PQ], "duplicate_header"),
+        (["garbage"], "malformed_signature"),
+    ],
+)
+def test_dual_rejections_log_the_contract_reason(
+    dual, calls, caplog, post_quantum_values, reason
+):
+    with caplog.at_level("WARNING"):
+        response = get(
+            build_app("request", calls), dual_headers(post_quantum_values)
+        )
+
+    assert response.status_code == 403
+    assert f"outcome=rejected reason={reason}" in caplog.text
+
+
+def test_direct_call_of_header_dependency_takes_the_post_quantum_signature(
+    policy,
+):
+    profile = get_profile_from_header(
+        VALID_DUAL["profileHeader"],
+        VALID_DUAL["signature"],
+        post_quantum_signature_header=VALID_PQ,
+    )
+    assert str(profile.acc_id) == ACCOUNT
+
+    if policy == "classical":
+        return
+
+    with pytest.raises(Exception) as rejected:
+        get_profile_from_header(
+            VALID_DUAL["profileHeader"], VALID_DUAL["signature"]
+        )
+    assert getattr(rejected.value, "status_code", None) == 403
+
+
+def test_dual_policy_without_ml_dsa_fails_closed_with_500(
+    frozen_clock, monkeypatch, calls
+):
+    import sys
+
+    reset_profile_signature_configuration()
+    monkeypatch.setitem(
+        sys.modules, "cryptography.hazmat.primitives.asymmetric.mldsa", None
+    )
+    monkeypatch.setenv("MYCELIUM_JWKS_URL", "https://gateway.test/jwks.json")
+    monkeypatch.setenv("MYC_PROFILE_SIGNATURE_AUDIENCE", "billing-api")
+    monkeypatch.setenv("MYC_PROFILE_SIGNATURE_POLICY", "dual")
+
+    response = get(build_app("request", calls), signed_headers())
+
+    reset_profile_signature_configuration()
+    assert response.status_code == 500
+    assert calls["count"] == 0

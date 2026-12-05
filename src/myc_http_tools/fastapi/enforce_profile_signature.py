@@ -7,6 +7,10 @@ the gateway JWKS, so a verification may block while they are (re)fetched:
 the HTTP middleware runs it in a worker thread, and FastAPI already runs the
 synchronous header dependencies in its thread pool.
 
+Under the ``dual`` policy ``x-mycelium-profile-signature-pq`` is required as
+well. Under ``classical`` it is not read at all, so nothing it carries can
+refuse a request the policy accepts.
+
 Responses are generic: 403 ``Unable to verify Mycelium profile`` for any
 rejection, 500 for configuration or internal errors. The detailed ``reason``
 is only logged, without tokens, claims or profile content.
@@ -30,6 +34,7 @@ from myc_http_tools.profile_signature_config import (
 from myc_http_tools.settings import (
     DEFAULT_PROFILE_KEY,
     DEFAULT_PROFILE_SIGNATURE_KEY,
+    DEFAULT_PROFILE_SIGNATURE_PQ_KEY,
 )
 
 logger = logging.getLogger(__name__)
@@ -65,16 +70,29 @@ def _single(values: Sequence[str], missing_reason: str) -> str:
     return values[0]
 
 
+def _post_quantum_signature(
+    values: Sequence[str], verifier: JwksProfileSignatureVerifier
+) -> Optional[str]:
+    """The post-quantum signature, read only when the policy needs it."""
+    if not verifier.requires_post_quantum_signature:
+        return None
+
+    return _single(values, "missing_post_quantum_signature")
+
+
 def verified_profile(
     profile_values: Sequence[str],
     signature_values: Sequence[str],
+    post_quantum_signature_values: Sequence[str],
     verifier: JwksProfileSignatureVerifier,
 ) -> Profile:
     """Authenticate and decode the profile or raise ``HTTPException``."""
     try:
-        profile_header = _single(profile_values, "missing_profile")
-        signature_header = _single(signature_values, "missing_signature")
-        profile = verifier.verify_and_decode(profile_header, signature_header)
+        profile = verifier.verify_and_decode(
+            _single(profile_values, "missing_profile"),
+            _single(signature_values, "missing_signature"),
+            _post_quantum_signature(post_quantum_signature_values, verifier),
+        )
     except ProfileSignatureError as error:
         logger.warning(
             "profile_signature.verify outcome=rejected reason=%s", error.reason
@@ -98,11 +116,13 @@ def note_unverified_signature(signature_values: Sequence[str]) -> None:
 
 def header_values_from_request(
     request: Request,
-) -> tuple[list[str], list[str]]:
-    """All values of both headers, so duplicates can be rejected."""
+) -> tuple[list[str], list[str], list[str]]:
+    """All values of the profile, signature and post-quantum signature
+    headers, so duplicates can be rejected."""
     return (
         request.headers.getlist(DEFAULT_PROFILE_KEY),
         request.headers.getlist(DEFAULT_PROFILE_SIGNATURE_KEY),
+        request.headers.getlist(DEFAULT_PROFILE_SIGNATURE_PQ_KEY),
     )
 
 
@@ -110,7 +130,8 @@ def header_values(
     request: Optional[Request],
     profile_header: Optional[str],
     signature_header: Optional[str],
-) -> tuple[list[str], list[str]]:
+    post_quantum_signature_header: Optional[str],
+) -> tuple[list[str], list[str], list[str]]:
     """Prefer the full request headers; fall back to scalar arguments.
 
     The fallback only exists for direct (non-FastAPI) calls of the header
@@ -122,4 +143,9 @@ def header_values(
     return (
         [] if profile_header is None else [profile_header],
         [] if signature_header is None else [signature_header],
+        (
+            []
+            if post_quantum_signature_header is None
+            else [post_quantum_signature_header]
+        ),
     )

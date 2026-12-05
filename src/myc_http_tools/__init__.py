@@ -13,7 +13,9 @@ from .profile_signature_config import (
     configure_profile_signature,
     load_profile_signature_verifier_from_env,
 )
+from .profile_signature_policy import ProfileSignaturePolicy
 from .profile_signature_verifier import ProfileSignatureVerifier
+from .trusted_profile_keys import TrustedProfileKeys
 
 __all__ = [
     "MyceliumError",
@@ -23,7 +25,9 @@ __all__ = [
     "ProfileJwksFetchError",
     "ProfileSignatureConfigurationError",
     "ProfileSignatureError",
+    "ProfileSignaturePolicy",
     "ProfileSignatureVerifier",
+    "TrustedProfileKeys",
     "configure_profile_signature",
     "load_profile_signature_verifier_from_env",
 ]

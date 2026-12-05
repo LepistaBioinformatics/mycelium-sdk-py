@@ -1,99 +1,34 @@
 """Read the gateway profile JWKS into the keys a downstream trusts.
 
-Strict and whole-document: one unsafe entry (private member ``d``, another key
-type or curve, a key that is not 32 bytes of unpadded Base64URL, a
-non-canonical or duplicated ``kid``, a non-signature ``use`` or another
-``alg``) refuses the set, so the verifier keeps its last valid one instead of
-trusting a partial set. Unknown members are ignored (RFC 7517). Same rules as
-the gateway and the other SDKs (``jwks-vectors.json``).
+One ``kid`` names up to two keys, told apart by their algorithm: Ed25519 and
+ML-DSA-65. Reading is tolerant of the document and strict with each entry:
+an entry that is not exactly one of the two key forms (another key type, a
+private member, a wrong length, a non-canonical ``kid``) is skipped, so a
+gateway can publish key types this verifier does not know yet. A ``kid``
+listed twice for the same algorithm is ambiguous and trusted for neither. A
+document with no usable key is refused, so the verifier keeps its last valid
+set. Same rules as the gateway and the other SDKs (``jwks-vectors.json``).
 """
 
-import base64
-import binascii
 import json
-import re
+from collections import Counter
 from types import MappingProxyType
 from typing import Any, Mapping
 
 from myc_http_tools.exceptions import ProfileSignatureConfigurationError
-from myc_http_tools.profile_signature_verifier import is_canonical_key_version
+from myc_http_tools.profile_jwks.ed25519_public_jwk import (
+    read_ed25519_public_jwk,
+)
+from myc_http_tools.profile_jwks.ml_dsa_public_jwk import (
+    read_ml_dsa_65_public_jwk,
+)
+from myc_http_tools.trusted_profile_keys import TrustedProfileKeys
 
 _JWKS = "profile JWKS"
-_ED25519_PUBLIC_KEY_BYTES = 32
-_BASE64URL = re.compile(r"^[A-Za-z0-9_-]+$")
-_INSTALL_HINT = (
-    "Install the optional verification dependencies with: "
-    "pip install 'mycelium-http-tools[signature]'"
-)
 
 
 def _invalid(problem: str) -> ProfileSignatureConfigurationError:
     return ProfileSignatureConfigurationError(f"{_JWKS} {problem}")
-
-
-def require_verification_dependencies(setting: str) -> None:
-    """Configuration error when the ``signature`` extra is absent."""
-    try:
-        import cryptography.hazmat.primitives.asymmetric.ed25519  # noqa: F401
-        import jwt  # noqa: F401
-    except ImportError as error:
-        raise ProfileSignatureConfigurationError(
-            f"{setting} is set but verification dependencies are missing. "
-            f"{_INSTALL_HINT}"
-        ) from error
-
-
-def _expect_member(
-    entry: Mapping[str, Any], name: str, expected: str, required: bool
-) -> None:
-    if name not in entry and not required:
-        return
-
-    value = entry.get(name)
-    if not (isinstance(value, str) and value == expected):
-        raise _invalid(f"entry member {name} must be {expected}")
-
-
-def _read_kid(entry: Mapping[str, Any]) -> str:
-    kid = entry.get("kid")
-    if not (isinstance(kid, str) and is_canonical_key_version(kid)):
-        raise _invalid("entry kid must be a canonical positive integer")
-
-    return kid
-
-
-def _read_x(entry: Mapping[str, Any]) -> bytes:
-    x = entry.get("x")
-    problem = "entry x must be a 32-byte Base64URL key"
-    if not (isinstance(x, str) and _BASE64URL.fullmatch(x)):
-        raise _invalid(problem)
-
-    try:
-        raw = base64.urlsafe_b64decode(x + "=" * (-len(x) % 4))
-    except (binascii.Error, ValueError) as error:
-        raise _invalid(problem) from error
-
-    canonical = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-    if len(raw) != _ED25519_PUBLIC_KEY_BYTES or canonical != x:
-        raise _invalid(problem)
-
-    return raw
-
-
-def read_ed25519_public_jwk(entry: Any) -> tuple[str, bytes]:
-    """``(kid, raw public key)`` of one JWK, or a configuration error."""
-    if not isinstance(entry, dict):
-        raise _invalid("entry is not a JSON object")
-
-    if "d" in entry:
-        raise _invalid("entry carries private key material (d)")
-
-    _expect_member(entry, "kty", "OKP", True)
-    _expect_member(entry, "crv", "Ed25519", True)
-    _expect_member(entry, "use", "sig", False)
-    _expect_member(entry, "alg", "EdDSA", False)
-
-    return _read_kid(entry), _read_x(entry)
 
 
 def _read_entries(document: bytes) -> list:
@@ -109,18 +44,39 @@ def _read_entries(document: bytes) -> list:
     return entries
 
 
-def trusted_profile_keys_from_jwks(document: bytes) -> Mapping[str, Any]:
-    """Parse a JWKS document into a read-only ``kid -> Ed25519PublicKey``."""
+def _unambiguous(keys: list[tuple[str, Any]]) -> Mapping[str, Any]:
+    """Drop every ``kid`` listed more than once for one algorithm."""
+    listed = Counter(kid for kid, _ in keys)
+
+    return MappingProxyType(
+        {kid: key for kid, key in keys if listed[kid] == 1}
+    )
+
+
+def trusted_profile_keys_from_jwks(document: bytes) -> TrustedProfileKeys:
+    """Parse a JWKS document into the keys of both algorithms by ``kid``."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import (
         Ed25519PublicKey,
     )
 
-    keys: dict[str, Any] = {}
+    classical: list[tuple[str, Any]] = []
+    post_quantum: list[tuple[str, Any]] = []
     for entry in _read_entries(document):
-        kid, raw = read_ed25519_public_jwk(entry)
-        if kid in keys:
-            raise _invalid("has a duplicated kid")
+        ed25519 = read_ed25519_public_jwk(entry)
+        if ed25519 is not None:
+            kid, raw = ed25519
+            classical.append((kid, Ed25519PublicKey.from_public_bytes(raw)))
+            continue
 
-        keys[kid] = Ed25519PublicKey.from_public_bytes(raw)
+        ml_dsa_65 = read_ml_dsa_65_public_jwk(entry)
+        if ml_dsa_65 is not None:
+            post_quantum.append(ml_dsa_65)
 
-    return MappingProxyType(keys)
+    keys = TrustedProfileKeys(
+        classical=_unambiguous(classical),
+        post_quantum=_unambiguous(post_quantum),
+    )
+    if len(keys) == 0:
+        raise _invalid("has no usable key")
+
+    return keys

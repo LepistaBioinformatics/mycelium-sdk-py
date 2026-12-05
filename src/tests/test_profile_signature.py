@@ -139,7 +139,7 @@ def test_prepared_verifier_reuses_key_without_pem_file_or_network_io(monkeypatch
 def verifier_for(vector) -> ProfileSignatureVerifier:
     """One verification pass with the vector's keys read from a JWKS."""
     return ProfileSignatureVerifier(
-        public_keys=trusted_profile_keys_from_jwks(
+        keys=trusted_profile_keys_from_jwks(
             jwks_document(vector["trustedKeyVersions"])
         ),
         tolerance_seconds=vector["toleranceSeconds"],
@@ -325,6 +325,12 @@ def test_plain_http_needs_the_development_switch(switch, accepted):
         {"MYC_PROFILE_SIGNATURE_TOLERANCE_SECONDS": "sixty"},
         {"MYC_PROFILE_SIGNATURE_TOLERANCE_SECONDS": "1.5"},
         {"MYC_PROFILE_SIGNATURE_AUDIENCE": "  "},
+        {"MYC_PROFILE_SIGNATURE_POLICY": ""},
+        {"MYC_PROFILE_SIGNATURE_POLICY": "Dual"},
+        {"MYC_PROFILE_SIGNATURE_POLICY": "pq"},
+        {"MYC_PROFILE_SIGNATURE_POLICY": "post-quantum"},
+        {"MYC_PROFILE_SIGNATURE_POLICY": "off"},
+        {"MYC_PROFILE_SIGNATURE_POLICY": "true"},
         {"MYCELIUM_JWKS_ALLOW_INSECURE_HTTP": "maybe"},
         env_for(MYCELIUM_JWKS_URL=""),
         env_for(MYCELIUM_JWKS_URL="/.well-known/mycelium-profile-jwks.json"),
@@ -347,6 +353,59 @@ def test_missing_optional_dependencies_is_a_configuration_error(monkeypatch):
         load_profile_signature_verifier_from_env(env_for())
 
     assert "mycelium-http-tools[signature]" in error.value.message
+
+
+@pytest.mark.parametrize(
+    ("raw", "requires_post_quantum"),
+    [(None, False), ("classical", False), (" classical ", False),
+     ("dual", True), (" dual ", True)],
+)
+def test_reads_the_signature_policy(raw, requires_post_quantum):
+    env = env_for()
+    if raw is not None:
+        env["MYC_PROFILE_SIGNATURE_POLICY"] = raw
+
+    verifier = load_profile_signature_verifier_from_env(env)
+
+    assert verifier.requires_post_quantum_signature is requires_post_quantum
+
+
+def test_dual_policy_without_ml_dsa_module_is_a_configuration_error(
+    monkeypatch,
+):
+    """A ``cryptography`` older than the ML-DSA module: never a fallback."""
+    monkeypatch.setitem(
+        sys.modules, "cryptography.hazmat.primitives.asymmetric.mldsa", None
+    )
+
+    with pytest.raises(ProfileSignatureConfigurationError) as error:
+        load_profile_signature_verifier_from_env(
+            env_for(MYC_PROFILE_SIGNATURE_POLICY="dual")
+        )
+
+    assert "MYC_PROFILE_SIGNATURE_POLICY" in error.value.message
+    assert load_profile_signature_verifier_from_env(env_for()) is not None
+
+
+def test_dual_policy_on_a_backend_without_ml_dsa_is_a_configuration_error(
+    monkeypatch,
+):
+    from cryptography.exceptions import UnsupportedAlgorithm
+    from cryptography.hazmat.primitives.asymmetric import mldsa
+
+    def unsupported(_cls, _data):
+        raise UnsupportedAlgorithm("ML-DSA-65 is not supported")
+
+    monkeypatch.setattr(
+        mldsa.MLDSA65PublicKey, "from_public_bytes", classmethod(unsupported)
+    )
+
+    with pytest.raises(ProfileSignatureConfigurationError):
+        load_profile_signature_verifier_from_env(
+            env_for(MYC_PROFILE_SIGNATURE_POLICY="dual")
+        )
+
+    assert load_profile_signature_verifier_from_env(env_for()) is not None
 
 
 # ? ---------------------------------------------------------------------------
@@ -414,7 +473,7 @@ def test_configure_raises_at_startup(clean_state):
         env_for(), fetcher=fetcher_for(["2"]), prefetch=True
     )
     assert get_profile_signature_verifier() is verifier
-    assert list(verifier.store.current()[0]) == ["2"]
+    assert list(verifier.store.current()[0].classical) == ["2"]
 
 
 def test_configure_does_not_need_the_gateway_by_default(clean_state):
@@ -424,4 +483,4 @@ def test_configure_does_not_need_the_gateway_by_default(clean_state):
     verifier = configure_profile_signature(env_for(), fetcher=gateway_down)
 
     assert verifier is not None
-    assert dict(verifier.store.current()[0]) == {}
+    assert len(verifier.store.current()[0]) == 0

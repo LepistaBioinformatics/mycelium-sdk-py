@@ -8,7 +8,10 @@ keys.
 
 import re
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional
+from typing import Optional
+
+from myc_http_tools.profile_signature_policy import ProfileSignaturePolicy
+from myc_http_tools.trusted_profile_keys import TrustedProfileKeys
 
 _CANONICAL_VERSION = re.compile(r"^[1-9][0-9]*$")
 _MAX_KEY_VERSION = 4_294_967_295
@@ -16,17 +19,18 @@ _MAX_KEY_VERSION = 4_294_967_295
 
 @dataclass(frozen=True)
 class ProfileSignatureVerifier:
-    """Immutable verification settings: trusted keys by ``kid``.
+    """Immutable verification settings: trusted keys and what is required.
 
-    ``public_keys`` maps the canonical key version (the JWS ``kid``) to an
-    ``Ed25519PublicKey``. It is a read-only mapping. ``expected_audience`` is
-    optional here so the shared vectors can exercise both cases; a configured
-    downstream always has one.
+    ``keys`` holds the keys of both algorithms by canonical key version (the
+    JWS ``kid``). ``expected_audience`` is optional here so the shared
+    vectors can exercise both cases; a configured downstream always has one.
+    ``policy`` decides whether the ML-DSA-65 signature is required too.
     """
 
-    public_keys: Mapping[str, Any]
+    keys: TrustedProfileKeys
     tolerance_seconds: int
     expected_audience: Optional[str] = None
+    policy: ProfileSignaturePolicy = ProfileSignaturePolicy.CLASSICAL
 
 
 def is_canonical_key_version(raw: str) -> bool:

@@ -3,6 +3,9 @@ version = "0.4.0"
 version_files = ["src/myc_http_tools/__version__.py", "pyproject.toml"]
 name = "cz_conventional_commits"
 tag_format = "v$version"
+# While the version is 0.x a breaking change bumps the minor (0.4 -> 0.5),
+# not the major: 1.0.0 is a deliberate release, never a side effect.
+major_version_zero = true
 # bump.yml pushes with `git push --follow-tags`, which only sends annotated tags
 annotated_tag = true
 bump_message = "bump: $current_version → $new_version [skip-ci]"
