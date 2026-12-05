@@ -1,3 +1,19 @@
+## v0.5.0 (2026-12-05)
+
+### BREAKING CHANGE
+
+- the profile JWKS is read tolerantly. An entry that is
+not exactly an Ed25519 or an ML-DSA-65 public key is skipped and a kid
+listed twice for one algorithm is dropped, instead of refusing the whole
+document. `trusted_profile_keys_from_jwks`, `FetchedProfileJwks.keys`
+and `ProfileKeyStore.current()` carry a `TrustedProfileKeys`;
+`ProfileSignatureVerifier(public_keys=...)` became `keys=...`. The
+`signature` extra requires `cryptography >= 48.0.0`.
+
+### Feat
+
+- verify the gateway's post-quantum profile signature
+
 ## v0.4.0 (2026-11-22)
 
 ### Feat
