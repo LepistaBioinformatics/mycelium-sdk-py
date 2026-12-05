@@ -36,6 +36,19 @@ pip install mycelium-http-tools[fastapi,signature]
 pip install mycelium-http-tools[dev,fastapi,signature]
 ```
 
+### Known dependency issue: `opentelemetry-api` 1.46.0
+
+`opentelemetry-api` 1.46.0 (released 2026-12-04) changed `get_logger()`. With
+FastAPI 0.165.1 or older, FastAPI's built-in telemetry then raises a
+`TypeError` on **every** request and the application answers a bare `500`,
+whatever the route does. This is unrelated to this SDK, but a service that
+installs it with the `fastapi` extra is a FastAPI service, so:
+
+- the `fastapi` extra excludes that one release (`opentelemetry-api != 1.46.0`),
+  so a fresh install resolves to a working pair;
+- if your lock file already pins `opentelemetry-api == 1.46.0`, move it to
+  1.46.1 or newer, or upgrade FastAPI to 0.165.2 or newer. Either one fixes it.
+
 ## Core usage
 
 ```python
