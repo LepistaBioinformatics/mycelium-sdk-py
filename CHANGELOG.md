@@ -1,3 +1,9 @@
+## v0.5.1 (2026-12-05)
+
+### Fix
+
+- exclude the opentelemetry-api release that breaks FastAPI
+
 ## v0.5.0 (2026-12-05)
 
 ### BREAKING CHANGE
